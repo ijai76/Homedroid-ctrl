@@ -2,105 +2,107 @@
 <html lang="id">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Homedroid Ctrl</title>
+<title>Galeri HP</title>
 <style>
 :root{color-scheme:light dark}
-body{font:16px system-ui,sans-serif;max-width:32rem;margin:auto;padding:8px;text-align:center}
-#screen{display:block;margin:auto;max-width:100%;max-height:68vh;min-height:200px;background:#000;
-  touch-action:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
-.row{display:flex;gap:6px;margin:6px 0}
-button,input,select{font:inherit;padding:10px;min-width:0}
-.row>*{flex:1}
-#text{flex:3}
-#status{min-height:1.4em;margin:4px 0;font-size:14px}
+body{font:16px system-ui,sans-serif;margin:0}
+header{position:sticky;top:0;background:Canvas;display:flex;gap:6px;padding:8px;z-index:1}
+header button{flex:1;font:inherit;padding:10px}
+button[aria-pressed=true]{font-weight:700;border-width:3px}
+#status{text-align:center;margin:8px}
+#grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(108px,1fr));gap:2px}
+#grid button{position:relative;aspect-ratio:1;padding:0;border:0;background:#333;color:#fff}
+#grid img{width:100%;height:100%;object-fit:cover;display:block}
+#grid span{position:absolute;left:4px;bottom:4px;background:#000a;padding:0 6px;border-radius:4px}
+dialog{width:100%;max-width:100%;height:100%;max-height:100%;box-sizing:border-box;border:0;background:#000;color:#fff;padding:8px}
+dialog[open]{display:flex;flex-direction:column;gap:8px}
+#view{flex:1;min-height:0;display:flex;align-items:center;justify-content:center}
+#view>*{max-width:100%;max-height:100%}
+dialog p{margin:0;font-size:14px;word-break:break-all}
+dialog .row{display:flex;gap:8px}
+dialog .row>*{flex:1;text-align:center;font:inherit;padding:10px;color:#fff;background:#333;border:0}
 </style>
-<p id="status" role="status">Menyambungkan...</p>
-<img id="screen" alt="Layar HP" draggable="false">
-<div class="row">
-  <button data-key="back">◀ Back</button>
-  <button data-key="home">● Home</button>
-  <button data-key="recent">■ Recent</button>
-</div>
-<div class="row">
-  <button data-key="wake">Wake</button>
-  <button data-key="power">Power</button>
-  <button data-key="voldown">Vol −</button>
-  <button data-key="volup">Vol +</button>
-</div>
-<form class="row" id="form">
-  <input id="text" aria-label="Teks untuk diketik" placeholder="Ketik teks" maxlength="200" autocomplete="off" autocapitalize="off">
-  <button>Kirim</button>
-</form>
-<div class="row">
-  <button data-key="del">Hapus</button>
-  <button data-key="enter">Enter</button>
-</div>
-<div class="row">
-  <select id="w" aria-label="Kualitas"><option value="360">360p</option><option value="480" selected>480p</option><option value="720">720p</option></select>
-  <select id="fps" aria-label="FPS maksimal"><option value="4">4 fps</option><option value="8" selected>8 fps</option><option value="12">12 fps</option></select>
-  <button id="reload">Muat ulang</button>
-</div>
+<header>
+  <button data-type="" aria-pressed="true">Semua</button>
+  <button data-type="photo" aria-pressed="false">Foto</button>
+  <button data-type="video" aria-pressed="false">Video</button>
+  <button id="refresh" aria-label="Pindai ulang">↻</button>
+</header>
+<p id="status" role="status"></p>
+<main id="grid"></main>
+<p style="text-align:center"><button id="more" hidden>Muat lagi</button></p>
+<dialog id="box">
+  <p id="name"></p>
+  <div id="view"></div>
+  <div class="row"><a id="download" download>Unduh</a><button id="close">Tutup</button></div>
+</dialog>
 <script>
 const $ = id => document.getElementById(id)
-const img = $('screen')
-const say = text => $('status').textContent = text
+let type = '', offset = 0, total = 1, busy = false, generation = 0
 
-function start() {
-  img.src = `/stream?w=${$('w').value}&fps=${$('fps').value}&t=${Date.now()}`
-}
-let queue = Promise.resolve() // keeps inputs in the order they were made
-function send(body) {
-  queue = queue.then(async () => {
-    const r = await fetch('/api/input', {method: 'POST', headers: {'X-Ctrl': '1'}, body: JSON.stringify(body)})
-    say(r.ok ? 'Terkirim' : (await r.json()).error)
-  }).catch(e => say(e.message))
-}
-
-const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v))
-function point(e) {
-  const r = img.getBoundingClientRect()
-  return {x: clamp((e.clientX - r.left) / r.width, 0, 1), y: clamp((e.clientY - r.top) / r.height, 0, 1),
-          px: e.clientX, py: e.clientY, at: e.timeStamp}
-}
-let down = null
-img.onpointerdown = e => {
-  if (!e.isPrimary) return
-  e.preventDefault()
-  img.setPointerCapture(e.pointerId)
-  down = point(e)
-}
-img.onpointercancel = () => down = null
-img.onpointerup = e => {
-  if (!down || !e.isPrimary) return
-  const a = down, b = point(e), ms = Math.round(b.at - a.at)
-  down = null
-  const moved = Math.hypot(b.px - a.px, b.py - a.py) > 10
-  if (!moved && ms < 500) send({type: 'tap', x: a.x, y: a.y})
-  else send({type: 'swipe', x: a.x, y: a.y, x2: moved ? b.x : a.x, y2: moved ? b.y : a.y, ms: clamp(ms, 50, 3000)})
-}
-img.oncontextmenu = e => e.preventDefault()
-
-document.querySelectorAll('[data-key]').forEach(b => b.onclick = () => send({type: 'key', key: b.dataset.key}))
-$('form').onsubmit = e => {
-  e.preventDefault()
-  if ($('text').value) send({type: 'text', text: $('text').value})
-  $('text').value = ''
-}
-$('w').onchange = $('fps').onchange = $('reload').onclick = start
-
-// Close the stream while hidden so the OPPO stops capturing.
-document.onvisibilitychange = () => document.hidden ? img.removeAttribute('src') : start()
-
-async function check() {
-  if (document.hidden) return
+async function load(refresh) {
+  if (busy || offset >= total) return
+  busy = true
+  const mine = generation
+  $('status').textContent = 'Memuat...'
   try {
-    const s = await (await fetch('/api/state')).json()
-    if (s.adb !== 'device') say('ADB: ' + s.adb)
-    else if (!s.streaming) { if (s.error) say(s.error); start() }
-    else if ($('status').textContent.startsWith('ADB') || $('status').textContent === 'Menyambungkan...') say('Tersambung')
-  } catch (e) { say('Server tidak terjangkau') }
+    const r = await fetch(`/api/list?type=${type}&offset=${offset}${refresh ? '&refresh=1' : ''}`)
+    const data = await r.json()
+    if (mine === generation) {
+      total = data.total
+      offset += data.items.length
+      data.items.forEach(add)
+      $('status').textContent = total ? `${total} file`
+        : data.storage ? 'Tidak ada foto atau video' : 'Penyimpanan tidak terbaca. Cek izin Storage Homedroid.'
+      $('more').hidden = offset >= total
+    }
+  } catch (e) { $('status').textContent = 'Server tidak terjangkau' }
+  busy = false
+  if (mine !== generation) load()
 }
-start()
-setInterval(check, 5000)
+
+function add(item) {
+  const name = item.p.split('/').pop()
+  const b = document.createElement('button')
+  const img = document.createElement('img')
+  img.loading = 'lazy'
+  img.alt = name
+  img.src = '/thumb?p=' + encodeURIComponent(item.p)
+  b.append(img)
+  if (item.video) b.append(Object.assign(document.createElement('span'), {textContent: '▶'}))
+  b.onclick = () => open(item, name)
+  $('grid').append(b)
+}
+
+function open(item, name) {
+  const url = '/file?p=' + encodeURIComponent(item.p)
+  const el = document.createElement(item.video ? 'video' : 'img')
+  if (item.video) Object.assign(el, {controls: true, autoplay: true, playsInline: true})
+  else el.alt = name
+  el.src = url
+  $('view').replaceChildren(el)
+  $('name').textContent = `${new Date(item.time * 1000).toLocaleString('id-ID')} · ${item.p}`
+  $('download').href = url
+  $('box').showModal()
+}
+
+function reset(refresh) {
+  generation++
+  offset = 0
+  total = 1
+  $('grid').replaceChildren()
+  load(refresh)
+}
+document.querySelectorAll('[data-type]').forEach(b => b.onclick = () => {
+  type = b.dataset.type
+  document.querySelectorAll('[data-type]').forEach(x => x.setAttribute('aria-pressed', x === b))
+  reset()
+})
+$('refresh').onclick = () => reset(true)
+$('more').onclick = () => load()
+$('close').onclick = () => $('box').close()
+$('box').onclose = () => $('view').replaceChildren() // stops the video
+new IntersectionObserver(e => e[0].isIntersecting && offset && load(), {rootMargin: '600px'}).observe($('more'))
+load()
 </script>
 </html>

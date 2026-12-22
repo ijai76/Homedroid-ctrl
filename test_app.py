@@ -1,28 +1,32 @@
-"""Self-check with a fake adb and the real ffmpeg: python3 test_app.py"""
-import base64, json, os, stat, sys, tempfile, threading, urllib.error, urllib.request
+"""Self-check with the real ffmpeg: python3 test_app.py"""
+import base64, json, os, subprocess, tempfile, threading, urllib.error, urllib.request
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import quote
 
 tmp = Path(tempfile.mkdtemp())
-log = tmp / "shell.log"
-(tmp / "adb").write_text(f"""#!{sys.executable}
-import struct, sys, time
-args = sys.argv[3:]
-frame = struct.pack("<III", 72, 152, 1) + bytes([200, 30, 30, 255]) * (72 * 152)
-if args == ["get-state"]:
-    print("device")
-elif args == ["exec-out", "screencap"]:
-    sys.stdout.buffer.write(frame)
-elif args[0] == "exec-out":
-    while True:
-        sys.stdout.buffer.write(frame); sys.stdout.flush(); time.sleep(0.05)
-elif args[0] == "shell":
-    open({str(log)!r}, "a").write(args[1] + "\\n")
-""")
-(tmp / "adb").chmod(stat.S_IRWXU)
-os.environ.update(PATH=f"{tmp}:{os.environ['PATH']}", CTRL_TOKEN="t" * 16)
+media = tmp / "sd"
+for d in ("DCIM", ".hidden", "Android/data/x"):
+    (media / d).mkdir(parents=True)
+
+
+def make(path, *args):
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=s=320x240:d=0.5", *args, str(path)], check=True)
+
+
+photo = media / "DCIM" / "foto 100% & #1.jpg"
+make(tmp / "a.jpg", "-frames:v", "1")
+(tmp / "a.jpg").rename(photo)
+clip = media / "DCIM" / "klip.mp4"
+make(clip)
+for hidden in (media / ".hidden" / "x.jpg", media / "Android/data/x/y.jpg", tmp / "secret.jpg", media / "catatan.txt"):
+    hidden.write_bytes(b"x")
+(media / "DCIM" / "link.jpg").symlink_to(tmp / "secret.jpg")
+os.utime(media / "DCIM" / "link.jpg", (0, 0), follow_symlinks=True)
+os.environ.update(MEDIA_DIRS=str(media), CTRL_TOKEN="t" * 16)
 import app
 
+app.CACHE = tmp / "thumbs"
 app.Handler.log_message = lambda *a: None
 server = ThreadingHTTPServer(("127.0.0.1", 0), app.Handler)
 threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -30,42 +34,25 @@ base = "http://127.0.0.1:%d" % server.server_port
 GOOD = "Basic " + base64.b64encode(b"me:" + b"t" * 16).decode()
 
 
-def open_url(path, body=None, auth=GOOD, csrf=True):
-    headers = {"Authorization": auth, **({"X-Ctrl": "1"} if csrf else {})}
-    data = None if body is None else json.dumps(body).encode()
+def get(path, auth=GOOD, **headers):
     try:
-        return urllib.request.urlopen(urllib.request.Request(base + path, data=data, headers=headers), timeout=20)
+        r = urllib.request.urlopen(urllib.request.Request(base + path, headers={"Authorization": auth, **headers}), timeout=30)
     except urllib.error.HTTPError as e:
-        return e
+        r = e
+    return r.status, r.read(), r.headers
 
 
-def post(body, **kw):
-    return open_url("/api/input", body, **kw).status
-
-
-assert open_url("/", auth="").status == 401
-assert open_url("/", auth="Basic " + base64.b64encode(b"me:wrong").decode()).status == 401
-assert open_url("/").status == 200
-assert post({"type": "key", "key": "home"}, csrf=False) == 403
-assert post({"type": "tap", "x": 0.5, "y": 0.5}) == 409  # no frame yet
-assert not log.exists()
-
-stream = open_url("/stream?w=360&fps=8")
-data = stream.read(3000)
-assert stream.status == 200 and b"--ffmpeg" in data and b"\xff\xd8" in data
-assert app.screen == [72, 152]
-assert json.load(open_url("/api/state")) == {"adb": "device", "streaming": True, "error": ""}
-stream.close()
-
-assert post({"type": "tap", "x": 1, "y": 0}) == 200
-assert post({"type": "swipe", "x": 0, "y": 0, "x2": 1, "y2": 1, "ms": 300}) == 200
-assert post({"type": "key", "key": "recent"}) == 200
-assert post({"type": "text", "text": "a b; reboot $(id)"}) == 200
-assert log.read_text().splitlines() == [
-    "input tap 71 0", "input swipe 0 0 71 151 300", "input keyevent 187",
-    "input text 'a%sb;%sreboot%s$(id)'"]
-for bad in ({"type": "tap", "x": 2, "y": 0}, {"type": "tap", "x": True, "y": 0}, {"type": "key", "key": "reboot"},
-            {"type": "text", "text": "a\nb"}, {"type": "shell"}):
-    assert post(bad) == 400, bad
-assert open_url("/stream?w=9999&fps=8").status == 400
+assert get("/api/list", auth="")[0] == 401
+data = json.loads(get("/api/list")[1])
+names = [Path(i["p"]).name for i in data["items"]]
+assert sorted(names) == ["foto 100% & #1.jpg", "klip.mp4", "link.jpg"], names
+assert json.loads(get("/api/list?type=video")[1])["total"] == 1
+for item in (photo, clip):
+    status, body, _ = get("/thumb?p=" + quote(str(item)))
+    assert status == 200 and body.startswith(b"\xff\xd8"), item.name
+for bad in (tmp / "secret.jpg", media / "DCIM" / "link.jpg", media / "catatan.txt", "/etc/passwd"):
+    assert get("/file?p=" + quote(str(bad)))[0] == 404, bad
+status, body, headers = get("/file?p=" + quote(str(clip)), Range="bytes=4-7")
+assert status == 206 and body == b"ftyp" and headers["Content-Range"].startswith("bytes 4-7/")
+assert get("/file?p=" + quote(str(photo)))[1] == photo.read_bytes()
 print("OK")
