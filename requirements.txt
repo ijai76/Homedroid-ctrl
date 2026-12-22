@@ -1,1 +1,1 @@
-# Tanpa dependensi. File ini ada agar Homedroid mengenali proyek Python.
+# Tanpa paket pip. File ini ada agar Homedroid mengenali proyek Python.

@@ -1,69 +1,52 @@
 # Homedroid-ctrl
 
-Panel kontrol ringan untuk HP Android yang menjalankan [Homedroid](https://github.com/sudiptacmd/homedroid).
-Hanya pustaka standar Python, tanpa dependensi.
+Lihat dan kontrol layar HP Android dari browser HP lain. Server berjalan di HP itu sendiri
+(Homedroid Deployments) dan memakai ADB lokal `127.0.0.1:5555`.
 
-Fitur: status perangkat, senter, TTS, foto kamera, dan (opsional) perintah shell di Alpine.
+`adb screencap` -> `ffmpeg` -> MJPEG di `<img>`; sentuhan dan tombol -> `adb shell input`.
+Hanya pustaka standar Python, tanpa paket pip.
 
-## Deploy
+## 1. Siapkan HP target (sekali, pakai PC)
 
-Deployments → New deployment → From Git
+1. Developer options: aktifkan **USB debugging**. Jika ada, aktifkan **Disable permission monitoring** (ColorOS).
+2. Colok USB ke PC, lalu `adb tcpip 5555`. **Ulangi setiap kali HP reboot.**
+
+## 2. Deploy
+
+Homedroid (`:8800`) -> Deployments -> New deployment -> From Git
 
 | Kolom | Isi |
 | --- | --- |
-| Name | `homedroid-ctrl` |
 | Port | `8787` |
 | Repository URL | `https://github.com/ijai76/Homedroid-ctrl` |
 | Branch | `main` |
 | Runtime | Python |
-| Build command | (kosongkan) |
+| Build command | `apk add --no-cache android-tools ffmpeg` |
 | Start command | `exec python app.py` |
+| Environment | `CTRL_TOKEN` = token acak minimal 16 karakter |
 
-Repo privat perlu akses dari HP: pakai repo publik, atau URL berisi token GitHub read-only.
+## 3. Izinkan ADB (sekali)
 
-## Environment variables
+Buka `http://IP-HP:8787`, login dengan nama apa saja dan password = `CTRL_TOKEN`.
+Saat pertama kali, HP menampilkan **Allow USB debugging?** untuk kunci ADB milik server.
+Layar rusak: jalankan `scrcpy -d` dari PC, centang **Always allow**, lalu OK.
 
-| Nama | Wajib | Keterangan |
-| --- | --- | --- |
-| `CTRL_TOKEN` | ya | Token login, minimal 16 karakter. Buat: `head -c 24 /dev/urandom \| base64` |
-| `HOMEDROID_PASSWORD` | untuk status/senter/TTS/kamera | Password dashboard Homedroid |
-| `HOMEDROID_URL` | tidak | Default `http://127.0.0.1:8800` |
-| `ALLOW_SHELL` | tidak | `1` untuk mengaktifkan `/api/run` |
+## Kontrol
 
-`PORT` diisi otomatis oleh Homedroid. File `.env` tidak dibaca aplikasi.
-
-## Kamera dan senter
-
-Butuh modul **IPCam** terpasang, dan akses kamera + mikrofon diaktifkan **sekali di aplikasi Homedroid di HP**.
-Jika layar rusak, coba lewat `scrcpy` (perlu USB debugging yang sudah aktif) atau mouse USB OTG.
-
-## API / webhook
-
-Semua `/api/*` butuh header `Authorization: Bearer <CTRL_TOKEN>`.
-
-```sh
-H="Authorization: Bearer $CTRL_TOKEN"; U=http://IP-HP:8787
-curl -H "$H" $U/api/status
-curl -H "$H" -d '{"text":"Halo"}' $U/api/speak
-curl -H "$H" -d '{"on":true}' $U/api/torch
-curl -H "$H" -d '{"front":false}' $U/api/photo
-curl -H "$H" $U/api/photo/latest -o foto.jpg
-curl -H "$H" -d '{"cmd":"uptime"}' $U/api/run
-```
-
-`/health` terbuka tanpa token. Perintah shell dibatasi 30 detik, satu per satu, output 16 KB terakhir.
-
-## Keamanan
-
-- HTTP biasa: pakai hanya di LAN tepercaya atau lewat Tailscale. Jangan buka port ke internet.
-- `ALLOW_SHELL=1` memberi pemegang token kendali penuh atas Alpine di Homedroid, termasuk
-  kemungkinan membaca password dashboard. Biarkan mati jika tidak perlu.
-- Jika dashboard memakai allow-list IP, tambahkan `127.0.0.1`.
+Ketuk = tap, geser = swipe, tahan = long press. **Wake** menyalakan layar. Layar mati tampil hitam.
 
 ## Batasan
 
-Tanpa root, aplikasi ini tidak bisa reboot HP, mengatur layar, atau mensimulasikan sentuhan.
+- Perkiraan beberapa FPS saja di Helio P35; pilih 360p bila lambat. Tiap `input` bisa butuh sekitar 1 detik.
+- Teks hanya ASCII (batasan `input text`); urutan `%s` terketik sebagai spasi.
+- Satu penonton pada satu waktu. Tanpa suara. Konten `FLAG_SECURE` tampil hitam.
+
+## Keamanan
+
+- HTTP biasa: pakai hanya di Wi-Fi tepercaya atau lewat Tailscale. Jangan buka port ke internet.
+- Siapa pun yang punya token bisa mengendalikan HP ini sepenuhnya.
+- Port ADB 5555 terbuka di jaringan (dilindungi dialog otorisasi ADB). Jangan izinkan kunci yang tidak dikenal.
 
 ## Tes
 
-`python3 test_app.py`
+`python3 test_app.py` (butuh `ffmpeg`).

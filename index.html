@@ -5,66 +5,102 @@
 <title>Homedroid Ctrl</title>
 <style>
 :root{color-scheme:light dark}
-body{font:16px system-ui,sans-serif;max-width:32rem;margin:auto;padding:16px}
-input,textarea,button{font:inherit;padding:10px;box-sizing:border-box}
-input[type=password],textarea{width:100%}
-button{margin:4px 4px 4px 0}
-pre{white-space:pre-wrap;word-break:break-word}
-img{max-width:100%}
+body{font:16px system-ui,sans-serif;max-width:32rem;margin:auto;padding:8px;text-align:center}
+#screen{display:block;margin:auto;max-width:100%;max-height:68vh;min-height:200px;background:#000;
+  touch-action:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
+.row{display:flex;gap:6px;margin:6px 0}
+button,input,select{font:inherit;padding:10px;min-width:0}
+.row>*{flex:1}
+#text{flex:3}
+#status{min-height:1.4em;margin:4px 0;font-size:14px}
 </style>
-<h1>Homedroid Ctrl</h1>
-<label>Token <input id="token" type="password" autocomplete="current-password"></label>
-
-<h2>Perangkat</h2>
-<button onclick="call('/api/status')">Status</button>
-<button onclick="call('/api/torch',{on:true})">Senter nyala</button>
-<button onclick="call('/api/torch',{on:false})">Senter mati</button>
-
-<h2>Bicara (TTS)</h2>
-<label>Teks <textarea id="text" maxlength="500"></textarea></label>
-<button onclick="call('/api/speak',{text:$('text').value})">Ucapkan</button>
-
-<h2>Kamera</h2>
-<button onclick="call('/api/photo',{})">Foto belakang</button>
-<button onclick="call('/api/photo',{front:true})">Foto depan</button>
-<button onclick="latest()">Lihat foto terakhir</button>
-<img id="img" alt="Foto terakhir" hidden>
-
-<h2>Perintah</h2>
-<label>Shell <textarea id="cmd" spellcheck="false"></textarea></label>
-<button onclick="call('/api/run',{cmd:$('cmd').value})">Jalankan</button>
-
-<h2>Hasil</h2>
-<pre id="out" role="status"></pre>
+<p id="status" role="status">Menyambungkan...</p>
+<img id="screen" alt="Layar HP" draggable="false">
+<div class="row">
+  <button data-key="back">◀ Back</button>
+  <button data-key="home">● Home</button>
+  <button data-key="recent">■ Recent</button>
+</div>
+<div class="row">
+  <button data-key="wake">Wake</button>
+  <button data-key="power">Power</button>
+  <button data-key="voldown">Vol −</button>
+  <button data-key="volup">Vol +</button>
+</div>
+<form class="row" id="form">
+  <input id="text" aria-label="Teks untuk diketik" placeholder="Ketik teks" maxlength="200" autocomplete="off" autocapitalize="off">
+  <button>Kirim</button>
+</form>
+<div class="row">
+  <button data-key="del">Hapus</button>
+  <button data-key="enter">Enter</button>
+</div>
+<div class="row">
+  <select id="w" aria-label="Kualitas"><option value="360">360p</option><option value="480" selected>480p</option><option value="720">720p</option></select>
+  <select id="fps" aria-label="FPS maksimal"><option value="4">4 fps</option><option value="8" selected>8 fps</option><option value="12">12 fps</option></select>
+  <button id="reload">Muat ulang</button>
+</div>
 <script>
 const $ = id => document.getElementById(id)
-$('token').value = sessionStorage.token || ''
-$('token').onchange = () => sessionStorage.token = $('token').value
+const img = $('screen')
+const say = text => $('status').textContent = text
 
-async function request(path, body) {
-  const r = await fetch(path, {
-    method: body ? 'POST' : 'GET',
-    headers: {Authorization: 'Bearer ' + $('token').value},
-    body: body && JSON.stringify(body)
-  })
-  if (!r.ok) throw new Error((await r.json()).error)
-  return r
+function start() {
+  img.src = `/stream?w=${$('w').value}&fps=${$('fps').value}&t=${Date.now()}`
 }
-async function call(path, body) {
-  $('out').textContent = '...'
+let queue = Promise.resolve() // keeps inputs in the order they were made
+function send(body) {
+  queue = queue.then(async () => {
+    const r = await fetch('/api/input', {method: 'POST', headers: {'X-Ctrl': '1'}, body: JSON.stringify(body)})
+    say(r.ok ? 'Terkirim' : (await r.json()).error)
+  }).catch(e => say(e.message))
+}
+
+const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v))
+function point(e) {
+  const r = img.getBoundingClientRect()
+  return {x: clamp((e.clientX - r.left) / r.width, 0, 1), y: clamp((e.clientY - r.top) / r.height, 0, 1),
+          px: e.clientX, py: e.clientY, at: e.timeStamp}
+}
+let down = null
+img.onpointerdown = e => {
+  if (!e.isPrimary) return
+  e.preventDefault()
+  img.setPointerCapture(e.pointerId)
+  down = point(e)
+}
+img.onpointercancel = () => down = null
+img.onpointerup = e => {
+  if (!down || !e.isPrimary) return
+  const a = down, b = point(e), ms = Math.round(b.at - a.at)
+  down = null
+  const moved = Math.hypot(b.px - a.px, b.py - a.py) > 10
+  if (!moved && ms < 500) send({type: 'tap', x: a.x, y: a.y})
+  else send({type: 'swipe', x: a.x, y: a.y, x2: moved ? b.x : a.x, y2: moved ? b.y : a.y, ms: clamp(ms, 50, 3000)})
+}
+img.oncontextmenu = e => e.preventDefault()
+
+document.querySelectorAll('[data-key]').forEach(b => b.onclick = () => send({type: 'key', key: b.dataset.key}))
+$('form').onsubmit = e => {
+  e.preventDefault()
+  if ($('text').value) send({type: 'text', text: $('text').value})
+  $('text').value = ''
+}
+$('w').onchange = $('fps').onchange = $('reload').onclick = start
+
+// Close the stream while hidden so the OPPO stops capturing.
+document.onvisibilitychange = () => document.hidden ? img.removeAttribute('src') : start()
+
+async function check() {
+  if (document.hidden) return
   try {
-    const data = await (await request(path, body)).json()
-    $('out').textContent = data.output ?? JSON.stringify(data, null, 2)
-    if ('exit' in data) $('out').textContent += `\n[exit ${data.exit}${data.timed_out ? ', timeout' : ''}]`
-  } catch (e) { $('out').textContent = e.message }
+    const s = await (await fetch('/api/state')).json()
+    if (s.adb !== 'device') say('ADB: ' + s.adb)
+    else if (!s.streaming) { if (s.error) say(s.error); start() }
+    else if ($('status').textContent.startsWith('ADB') || $('status').textContent === 'Menyambungkan...') say('Tersambung')
+  } catch (e) { say('Server tidak terjangkau') }
 }
-async function latest() {
-  try {
-    const blob = await (await request('/api/photo/latest')).blob()
-    URL.revokeObjectURL($('img').src)
-    $('img').src = URL.createObjectURL(blob)
-    $('img').hidden = false
-  } catch (e) { $('out').textContent = e.message }
-}
+start()
+setInterval(check, 5000)
 </script>
 </html>

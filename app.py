@@ -1,15 +1,20 @@
-"""Homedroid-ctrl: remote control panel. Python stdlib only."""
-import hmac, json, os, select, signal, subprocess, sys, threading, time, urllib.error, urllib.request
+"""Homedroid-ctrl: web screen mirror and remote control over local ADB. Python stdlib + adb + ffmpeg."""
+import base64, hmac, json, os, shlex, struct, subprocess, sys, threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 TOKEN = os.environ.get("CTRL_TOKEN", "")
-HD_URL = os.environ.get("HOMEDROID_URL", "http://127.0.0.1:8800").rstrip("/")
-HD_PASSWORD = os.environ.get("HOMEDROID_PASSWORD", "")
-ALLOW_SHELL = os.environ.get("ALLOW_SHELL") == "1"
-RUN_TIMEOUT, MAX_OUTPUT, MAX_BODY = 30, 16 * 1024, 4096
+SERIAL = "127.0.0.1:5555"
 INDEX = Path(__file__).with_name("index.html")
-run_lock = threading.Lock()
+KEYS = {"home": 3, "back": 4, "recent": 187, "power": 26, "wake": 224,
+        "volup": 24, "voldown": 25, "enter": 66, "del": 67}
+WIDTHS, RATES = (360, 480, 720), (4, 8, 12)
+PIX_FMT = {1: "rgba", 2: "rgb0", 5: "bgra"}  # Android pixel formats screencap can emit
+screen = [0, 0]          # size of the last captured frame, used to map touches
+viewer = []              # processes of the one active stream
+viewer_lock = threading.Lock()
+stream_error = [""]       # why the last stream failed; an <img> cannot show it
 
 
 class Fail(Exception):
@@ -18,147 +23,210 @@ class Fail(Exception):
         self.status = status
 
 
-def homedroid(path, body=None):
-    """Call the Homedroid dashboard API. Returns (bytes, content type)."""
-    if not HD_PASSWORD:
-        raise Fail(503, "HOMEDROID_PASSWORD belum diisi")
-    req = urllib.request.Request(
-        HD_URL + path,
-        data=None if body is None else json.dumps(body).encode(),
-        headers={"Authorization": "Bearer " + HD_PASSWORD, "Content-Type": "application/json"},
-    )
+def adb(*args, timeout=15):
     try:
-        with urllib.request.urlopen(req, timeout=20) as r:
-            return r.read(), r.headers.get("Content-Type", "application/json")
-    except urllib.error.HTTPError as e:
+        return subprocess.run(["adb", "-s", SERIAL, *args], capture_output=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise Fail(502, "ADB gagal: %s" % e)
+
+
+def adb_state():
+    """'device' when ready, otherwise ADB's own error text. Reconnects when needed."""
+    r = adb("get-state")
+    if r.stdout.strip() != b"device" and b"unauthorized" not in r.stderr:
+        # Not for unauthorized: reconnecting would dismiss the "Allow USB debugging" dialog.
+        if b"offline" in r.stderr:
+            adb("disconnect", SERIAL)
+        adb("connect", SERIAL)
+        r = adb("get-state")
+    return (r.stdout.strip() or r.stderr.strip()).decode(errors="replace")
+
+
+def fraction(body, key):
+    v = body.get(key)
+    if type(v) not in (int, float) or not 0 <= v <= 1:
+        raise Fail(400, "%s harus angka 0..1" % key)
+    return v
+
+
+def input_command(body):
+    """Turn a browser event into one `input ...` shell line. Everything is validated or quoted."""
+    kind = body.get("type")
+    if kind == "key":
+        if body.get("key") not in KEYS:
+            raise Fail(400, "Tombol tidak dikenal")
+        return "input keyevent %d" % KEYS[body["key"]]
+    if kind == "text":
+        text = body.get("text")
+        if not isinstance(text, str) or not 0 < len(text) <= 200 or not (text.isascii() and text.isprintable()):
+            raise Fail(400, "Teks 1-200 karakter, hanya huruf/angka/simbol ASCII")
+        return "input text " + shlex.quote(text.replace(" ", "%s"))
+    if kind in ("tap", "swipe"):
+        w, h = screen
+        if not w:
+            raise Fail(409, "Layar belum tampil")
+        keys = ("x", "y") if kind == "tap" else ("x", "y", "x2", "y2")
+        points = [round(fraction(body, k) * ((h if k[0] == "y" else w) - 1)) for k in keys]
+        if kind == "swipe":
+            ms = body.get("ms")
+            if type(ms) is not int or not 50 <= ms <= 3000:
+                raise Fail(400, "ms harus 50..3000")
+            points.append(ms)
+        return "input %s %s" % (kind, " ".join(map(str, points)))
+    raise Fail(400, "type tidak dikenal")
+
+
+def send_input(body):
+    command = input_command(body)
+    if adb_state() != "device":
+        raise Fail(502, "ADB belum tersambung")
+    r = adb("shell", command)
+    out = (r.stdout + r.stderr).decode(errors="replace")
+    if r.returncode or "Exception" in out:
+        hint = " Aktifkan 'Disable permission monitoring' di Developer options." if "INJECT_EVENTS" in out else ""
+        raise Fail(502, "input gagal: %s%s" % (out.strip()[:200], hint))
+
+
+def read_frame_header(data):
+    w, h, fmt = struct.unpack_from("<III", data)
+    if not (0 < w <= 4096 and 0 < h <= 4096) or fmt not in PIX_FMT:
+        raise Fail(502, "Format screencap tidak didukung: %dx%d format %d" % (w, h, fmt))
+    return w, h, fmt
+
+
+def stop(processes):
+    for p in processes:
+        p.kill()
+
+
+def open_stream(width, fps):
+    """Start adb (raw frames) -> ffmpeg (multipart JPEG). Returns the two processes."""
+    state = adb_state()
+    if state != "device":
+        raise Fail(502, "ADB: " + state)
+    first = adb("exec-out", "screencap").stdout
+    if len(first) < 12:
+        raise Fail(502, "screencap kosong")
+    w, h, fmt = read_frame_header(first)
+    header = len(first) - w * h * 4  # 12 bytes on Android 8.1, 16 on newer
+    if header not in (12, 16):
+        raise Fail(502, "Ukuran screencap tidak cocok")
+    screen[:] = w, h
+
+    with viewer_lock:  # one viewer at a time: a second encoder would not fit in RAM
+        stop(viewer)
+        source = subprocess.Popen(["adb", "-s", SERIAL, "exec-out", "while screencap; do sleep %.3f; done" % (1 / fps)],
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        encoder = subprocess.Popen(
+            ["ffmpeg", "-loglevel", "error", "-probesize", "32", "-analyzeduration", "0",
+             "-f", "rawvideo", "-pix_fmt", PIX_FMT[fmt], "-s", "%dx%d" % (w, h), "-i", "pipe:0",
+             "-vf", "scale=%d:-2" % min(width, w), "-threads", "1", "-q:v", "8",
+             "-f", "mpjpeg", "-flush_packets", "1", "pipe:1"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        viewer[:] = source, encoder
+
+    def pump():
         try:
-            message = json.loads(e.read())["error"]
-        except Exception:
-            message = "HTTP %d" % e.code
-        # Never forward 401: the page would think its own token is wrong.
-        raise Fail(502 if e.code == 401 else e.code, "Homedroid: " + message)
-    except OSError as e:
-        raise Fail(502, "Homedroid tidak bisa dihubungi: %s" % e)
-
-
-def camera():
-    return json.loads(homedroid("/api/camera")[0])
-
-
-def run_shell(cmd):
-    """Run one command; keep only the last MAX_OUTPUT bytes, kill the whole group on timeout."""
-    env = {k: v for k, v in os.environ.items() if k not in ("CTRL_TOKEN", "HOMEDROID_PASSWORD")}
-    p = subprocess.Popen(["/bin/sh", "-c", cmd], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                         stdin=subprocess.DEVNULL, env=env, start_new_session=True)
-    out, deadline, timed_out = b"", time.monotonic() + RUN_TIMEOUT, False
-    try:
-        while True:
-            left = deadline - time.monotonic()
-            if left <= 0 or not select.select([p.stdout], [], [], left)[0]:
-                timed_out = True
-                break
-            chunk = os.read(p.stdout.fileno(), 4096)
-            if not chunk:
-                break
-            out = (out + chunk)[-MAX_OUTPUT:]
-        if not timed_out:
-            try:
-                p.wait(max(0, deadline - time.monotonic()))
-            except subprocess.TimeoutExpired:
-                timed_out = True
-    finally:
-        if p.poll() is None or timed_out:
-            try:
-                os.killpg(p.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        p.wait()
-        p.stdout.close()
-    return {"exit": p.returncode, "timed_out": timed_out, "output": out.decode(errors="replace")}
-
-
-def api(method, path, body):
-    """Return a dict (sent as JSON) or (bytes, content type)."""
-    route = (method, path)
-    if route == ("GET", "/api/status"):
-        return homedroid("/api/status")
-    if route == ("POST", "/api/speak"):
-        text = str(body.get("text", "")).strip()
-        if not text or len(text) > 500:
-            raise Fail(400, "Teks harus 1-500 karakter")
-        return homedroid("/api/ai/speak", {"text": text})
-    if route == ("POST", "/api/torch"):
-        if not isinstance(body.get("on"), bool):
-            raise Fail(400, '"on" harus true atau false')
-        cam = next((c for c in camera().get("cameras", []) if c.get("flash")), None)
-        if not cam:
-            raise Fail(409, "Tidak ada kamera berflash")
-        return homedroid("/api/camera/torch", {"id": cam["id"], "enabled": body["on"]})
-    if route == ("POST", "/api/photo"):
-        cams = camera().get("cameras", [])
-        facing = "Front" if body.get("front") else "Rear"
-        cam = next((c for c in cams if c.get("facing") == facing), None)
-        if not cam:
-            raise Fail(409, "Kamera %s tidak ditemukan" % facing)
-        return homedroid("/api/camera/photo", {"id": cam["id"]})
-    if route == ("GET", "/api/photo/latest"):
-        names = [f["name"] for f in camera().get("files", []) if f["name"].endswith(".jpg")]
-        if not names:
-            raise Fail(404, "Belum ada foto")
-        return homedroid("/api/camera/files/" + max(names))
-    if route == ("POST", "/api/run"):
-        if not ALLOW_SHELL:
-            raise Fail(403, "Shell mati. Set ALLOW_SHELL=1 untuk mengaktifkan")
-        cmd = str(body.get("cmd", "")).strip()
-        if not cmd:
-            raise Fail(400, "cmd kosong")
-        if not run_lock.acquire(blocking=False):
-            raise Fail(429, "Perintah lain masih berjalan")
-        try:
-            return run_shell(cmd)
+            while True:
+                head = source.stdout.read(header)
+                # A size change (rotation) ends the stream; the page then reconnects.
+                if len(head) < header or read_frame_header(head) != (w, h, fmt):
+                    break
+                pixels = source.stdout.read(w * h * 4)
+                if len(pixels) < w * h * 4:
+                    break
+                encoder.stdin.write(pixels)
+                encoder.stdin.flush()
+        except (OSError, ValueError, Fail):
+            pass
         finally:
-            run_lock.release()
-    raise Fail(404, "Tidak ada endpoint itu")
+            source.kill()
+            try:
+                encoder.stdin.close()
+            except OSError:
+                pass
+
+    threading.Thread(target=pump, daemon=True).start()
+    return source, encoder
+
+
+def authorized(header):
+    """HTTP Basic auth: any user name, password = CTRL_TOKEN."""
+    try:
+        password = base64.b64decode(header.removeprefix("Basic "), validate=True).split(b":", 1)[1]
+    except (ValueError, IndexError):
+        return False
+    return hmac.compare_digest(password, TOKEN.encode())
 
 
 class Handler(BaseHTTPRequestHandler):
-    timeout = 15  # drop idle or slow clients
+    timeout = 15  # drop idle or stalled clients
 
-    def send(self, status, data, ctype="application/json"):
+    def send(self, status, data, ctype="application/json", extra=()):
         self.send_response(status)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("X-Frame-Options", "DENY")
+        for k, v in (("Content-Type", ctype), ("Content-Length", str(len(data))), ("Cache-Control", "no-store"),
+                     ("X-Frame-Options", "DENY"), ("X-Content-Type-Options", "nosniff"), *extra):
+            self.send_header(k, v)
         self.end_headers()
         self.wfile.write(data)
 
+    def stream(self, query):
+        try:
+            width, fps = int(query.get("w", ["480"])[0]), int(query.get("fps", ["8"])[0])
+        except ValueError:
+            width = fps = 0
+        if width not in WIDTHS or fps not in RATES:
+            raise Fail(400, "w atau fps tidak valid")
+        try:
+            processes = open_stream(width, fps)
+            stream_error[0] = ""
+        except Fail as e:
+            stream_error[0] = str(e)
+            raise
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "multipart/x-mixed-replace;boundary=ffmpeg")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            while chunk := processes[1].stdout.read1(65536):
+                self.wfile.write(chunk)
+        except OSError:
+            pass  # viewer went away
+        finally:
+            stop(processes)
+            for p in processes:
+                p.wait()
+
     def handle_request(self):
         try:
-            path = self.path.split("?")[0]
-            if self.command == "GET" and path == "/":
-                return self.send(200, INDEX.read_bytes(), "text/html; charset=utf-8")
-            if self.command == "GET" and path == "/health":
+            url = urlsplit(self.path)
+            if url.path == "/health":
                 return self.send(200, b'{"ok":true}')
-            given = self.headers.get("Authorization", "").encode()
-            if not hmac.compare_digest(given, ("Bearer " + TOKEN).encode()):
-                raise Fail(401, "Token salah")
-            body = {}
-            if self.command == "POST":
+            if not authorized(self.headers.get("Authorization", "")):
+                return self.send(401, b"Login diperlukan", "text/plain",
+                                 [("WWW-Authenticate", 'Basic realm="Homedroid-ctrl"')])
+            route = (self.command, url.path)
+            if route == ("GET", "/"):
+                return self.send(200, INDEX.read_bytes(), "text/html; charset=utf-8")
+            if route == ("GET", "/stream"):
+                return self.stream(parse_qs(url.query))
+            if route == ("GET", "/api/state"):
+                streaming = any(p.poll() is None for p in viewer[:1])
+                return self.send(200, json.dumps({"adb": adb_state(), "streaming": streaming, "error": stream_error[0]}).encode())
+            if route == ("POST", "/api/input"):
+                # Browsers resend Basic auth cross-site; a custom header cannot be sent cross-site.
+                if self.headers.get("X-Ctrl") != "1":
+                    raise Fail(403, "Header X-Ctrl: 1 wajib")
                 try:
                     size = int(self.headers.get("Content-Length") or 0)
-                    if not 0 <= size <= MAX_BODY:
-                        raise ValueError
-                    body = json.loads(self.rfile.read(size) or b"{}")
-                    if not isinstance(body, dict):
-                        raise ValueError
+                    body = json.loads(self.rfile.read(size)) if 0 < size <= 2048 else None
                 except ValueError:
-                    raise Fail(400, "Body harus objek JSON, maksimal 4 KB")
-            result = api(self.command, path, body)
-            if isinstance(result, dict):
-                return self.send(200, json.dumps(result).encode())
-            self.send(200, *result)
+                    body = None
+                if not isinstance(body, dict):
+                    raise Fail(400, "Body harus objek JSON, maksimal 2 KB")
+                send_input(body)
+                return self.send(200, b'{"ok":true}')
+            raise Fail(404, "Tidak ada endpoint itu")
         except Fail as e:
             self.send(e.status, json.dumps({"error": str(e)}).encode())
 
@@ -168,6 +236,13 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     if len(TOKEN) < 16:
         sys.exit("CTRL_TOKEN wajib diisi, minimal 16 karakter")
+    # Stop adb from also claiming port 5555 as "emulator-5554".
+    os.environ["ADB_LOCAL_TRANSPORT_MAX_PORT"] = "5554"
+    try:
+        subprocess.run(["adb", "start-server"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+        subprocess.run(["ffmpeg", "-version"], stdout=subprocess.DEVNULL, check=True)
+    except (OSError, subprocess.SubprocessError) as e:
+        sys.exit("adb/ffmpeg tidak siap (build command: apk add android-tools ffmpeg): %s" % e)
     address = (os.environ.get("HOST", "0.0.0.0"), int(os.environ.get("PORT", "8787")))
-    print("Homedroid-ctrl di %s:%d, shell %s" % (*address, "AKTIF" if ALLOW_SHELL else "mati"), flush=True)
+    print("Homedroid-ctrl di %s:%d" % address, flush=True)
     ThreadingHTTPServer(address, Handler).serve_forever()
