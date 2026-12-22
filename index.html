@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="id">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Homedroid Ctrl</title>
+<style>
+:root{color-scheme:light dark}
+body{font:16px system-ui,sans-serif;max-width:32rem;margin:auto;padding:16px}
+input,textarea,button{font:inherit;padding:10px;box-sizing:border-box}
+input[type=password],textarea{width:100%}
+button{margin:4px 4px 4px 0}
+pre{white-space:pre-wrap;word-break:break-word}
+img{max-width:100%}
+</style>
+<h1>Homedroid Ctrl</h1>
+<label>Token <input id="token" type="password" autocomplete="current-password"></label>
+
+<h2>Perangkat</h2>
+<button onclick="call('/api/status')">Status</button>
+<button onclick="call('/api/torch',{on:true})">Senter nyala</button>
+<button onclick="call('/api/torch',{on:false})">Senter mati</button>
+
+<h2>Bicara (TTS)</h2>
+<label>Teks <textarea id="text" maxlength="500"></textarea></label>
+<button onclick="call('/api/speak',{text:$('text').value})">Ucapkan</button>
+
+<h2>Kamera</h2>
+<button onclick="call('/api/photo',{})">Foto belakang</button>
+<button onclick="call('/api/photo',{front:true})">Foto depan</button>
+<button onclick="latest()">Lihat foto terakhir</button>
+<img id="img" alt="Foto terakhir" hidden>
+
+<h2>Perintah</h2>
+<label>Shell <textarea id="cmd" spellcheck="false"></textarea></label>
+<button onclick="call('/api/run',{cmd:$('cmd').value})">Jalankan</button>
+
+<h2>Hasil</h2>
+<pre id="out" role="status"></pre>
+<script>
+const $ = id => document.getElementById(id)
+$('token').value = sessionStorage.token || ''
+$('token').onchange = () => sessionStorage.token = $('token').value
+
+async function request(path, body) {
+  const r = await fetch(path, {
+    method: body ? 'POST' : 'GET',
+    headers: {Authorization: 'Bearer ' + $('token').value},
+    body: body && JSON.stringify(body)
+  })
+  if (!r.ok) throw new Error((await r.json()).error)
+  return r
+}
+async function call(path, body) {
+  $('out').textContent = '...'
+  try {
+    const data = await (await request(path, body)).json()
+    $('out').textContent = data.output ?? JSON.stringify(data, null, 2)
+    if ('exit' in data) $('out').textContent += `\n[exit ${data.exit}${data.timed_out ? ', timeout' : ''}]`
+  } catch (e) { $('out').textContent = e.message }
+}
+async function latest() {
+  try {
+    const blob = await (await request('/api/photo/latest')).blob()
+    URL.revokeObjectURL($('img').src)
+    $('img').src = URL.createObjectURL(blob)
+    $('img').hidden = false
+  } catch (e) { $('out').textContent = e.message }
+}
+</script>
+</html>
