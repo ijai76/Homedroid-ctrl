@@ -55,4 +55,25 @@ for bad in (tmp / "secret.jpg", media / "DCIM" / "link.jpg", media / "catatan.tx
 status, body, headers = get("/file?p=" + quote(str(clip)), Range="bytes=4-7")
 assert status == 206 and body == b"ftyp" and headers["Content-Range"].startswith("bytes 4-7/")
 assert get("/file?p=" + quote(str(photo)))[1] == photo.read_bytes()
+
+
+def post(paths, auth=GOOD, csrf=True):
+    headers = {"Authorization": auth, **({"X-Ctrl": "1"} if csrf else {})}
+    request = urllib.request.Request(base + "/api/delete", data=json.dumps({"paths": paths}).encode(), headers=headers)
+    try:
+        r = urllib.request.urlopen(request, timeout=30)
+    except urllib.error.HTTPError as e:
+        r = e
+    return r.status, r.read()
+
+
+assert post([str(photo)], auth="")[0] == 401
+assert post([str(photo)], csrf=False)[0] == 403
+assert photo.exists()
+thumbs = len(list(app.CACHE.glob("*.jpg")))
+status, body = post([str(photo), str(tmp / "secret.jpg"), str(media / "catatan.txt"), str(media), 5, "a\0b"])
+assert status == 200 and json.loads(body)["deleted"] == [str(photo)], body
+assert not photo.exists() and (tmp / "secret.jpg").exists() and (media / "catatan.txt").exists()
+assert len(list(app.CACHE.glob("*.jpg"))) == thumbs - 1
+assert json.loads(get("/api/list")[1])["total"] == 2
 print("OK")

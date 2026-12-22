@@ -53,15 +53,38 @@ def media_path(value):
     return path
 
 
-def thumbnail(path):
-    """A 240px square JPEG, cached on disk. An empty file remembers a failure."""
+def thumb_file(path):
     st = os.stat(path)
     key = hashlib.sha1(("%s|%s|%s" % (path, st.st_mtime_ns, st.st_size)).encode(errors="surrogateescape")).hexdigest()
-    out = CACHE / (key + ".jpg")
+    return CACHE / (key + ".jpg")
+
+
+def delete(values):
+    """Permanently delete media files. Returns the requested paths that are now gone."""
+    done = []
+    for value in values:
+        path = media_path(value) if isinstance(value, str) and "\0" not in value else None
+        if not path:
+            continue
+        try:
+            thumb = thumb_file(path)
+            os.remove(path)
+            thumb.unlink(missing_ok=True)  # no preview of a deleted file stays behind
+            done.append(value)
+        except OSError:
+            pass  # e.g. SD card that Android 8.1 does not let apps write to
+    with scan_lock:
+        cache["items"] = []  # forces the next listing to rescan
+    return done
+
+
+def thumbnail(path):
+    """A 240px square JPEG, cached on disk. An empty file remembers a failure."""
+    out = thumb_file(path)
     with encoders:
         if not out.exists():
             CACHE.mkdir(exist_ok=True)
-            tmp = out.with_name(key + ".tmp.jpg")
+            tmp = out.with_name(out.stem + ".tmp.jpg")
             video = os.path.splitext(path)[1].lower() in VIDEO
             # Videos: try one second in, then the first frame for very short clips.
             attempts = (["-ss", "1"], []) if video else (["-f", "image2", "-pattern_type", "none"],)
@@ -126,6 +149,33 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(chunk)
                 left -= len(chunk)
 
+    def authorized(self):
+        try:
+            password = base64.b64decode(self.headers.get("Authorization", "").removeprefix("Basic "),
+                                        validate=True).split(b":", 1)[1]
+        except (ValueError, IndexError):
+            password = b""
+        if hmac.compare_digest(password, TOKEN.encode()):
+            return True
+        self.send(401, b"Login diperlukan", "text/plain", [("WWW-Authenticate", 'Basic realm="Homedroid-ctrl"')])
+        return False
+
+    def do_POST(self):
+        self.close_connection = True  # an unread body must not be parsed as the next request
+        if not self.authorized():
+            return
+        # Browsers resend Basic auth cross-site; a custom header cannot be sent cross-site.
+        if self.path != "/api/delete" or self.headers.get("X-Ctrl") != "1":
+            return self.send(403, b'{"error":"Ditolak"}')
+        try:
+            size = int(self.headers.get("Content-Length") or 0)
+            paths = json.loads(self.rfile.read(size))["paths"] if 0 < size <= 512 * 1024 else None
+        except (ValueError, KeyError, TypeError):
+            paths = None
+        if not isinstance(paths, list):
+            return self.send(400, b'{"error":"Permintaan tidak valid"}')
+        self.send(200, json.dumps({"deleted": delete(paths)}).encode())
+
     def do_GET(self):
         url = urlsplit(self.path)
         query = parse_qs(url.query, errors="surrogateescape")
@@ -133,14 +183,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if url.path == "/health":
                 return self.send(200, b'{"ok":true}')
-            try:
-                password = base64.b64decode(self.headers.get("Authorization", "").removeprefix("Basic "),
-                                            validate=True).split(b":", 1)[1]
-            except (ValueError, IndexError):
-                password = b""
-            if not hmac.compare_digest(password, TOKEN.encode()):
-                return self.send(401, b"Login diperlukan", "text/plain",
-                                 [("WWW-Authenticate", 'Basic realm="Homedroid-ctrl"')])
+            if not self.authorized():
+                return
             if url.path == "/":
                 return self.send(200, (HERE / "index.html").read_bytes(), "text/html; charset=utf-8")
             if url.path == "/api/list":

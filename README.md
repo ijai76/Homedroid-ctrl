@@ -1,7 +1,7 @@
 # Homedroid-ctrl
 
 Galeri web untuk **semua** foto dan video di HP, terbaru di atas, tanpa membuka folder satu per satu.
-Hanya baca: tidak ada hapus atau ubah. Python pustaka standar + `ffmpeg` (thumbnail).
+Tombol **Pilih** untuk menghapus banyak file sekaligus. Python pustaka standar + `ffmpeg` (thumbnail).
 
 ## Izin (sekali, di HP server)
 
@@ -22,10 +22,12 @@ Buka `http://IP-HP:8787`, nama pengguna bebas, password = `CTRL_TOKEN`.
 
 ## Catatan
 
+- **Hapus bersifat permanen**, tidak ada tempat sampah. File di kartu SD tidak bisa dihapus (batasan Android 8.1).
+- "Pilih semua" hanya memilih yang sudah dimuat di layar.
 - Yang dipindai: `/storage/emulated/0` dan kartu SD. Folder tersembunyi dan `Android/data` dilewati.
 - Thumbnail dibuat saat pertama dilihat (bukaan pertama lambat), disimpan di `.thumbs/`.
 - Video diputar apa adanya; format yang tidak didukung browser bisa diunduh.
-- HTTP biasa: pakai hanya di Wi-Fi tepercaya atau Tailscale. Pemegang token bisa melihat semua foto dan video.
+- HTTP biasa: pakai hanya di Wi-Fi tepercaya atau Tailscale. Pemegang token bisa melihat dan menghapus semua foto dan video.
 
 ## Tes
 

@@ -10,6 +10,12 @@ header{position:sticky;top:0;background:Canvas;display:flex;gap:6px;padding:8px;
 header button{flex:1;font:inherit;padding:10px}
 button[aria-pressed=true]{font-weight:700;border-width:3px}
 #status{text-align:center;margin:8px}
+#bar{position:sticky;bottom:0;background:Canvas;display:flex;gap:6px;padding:8px}
+#bar[hidden]{display:none}
+#bar button{flex:1;font:inherit;padding:12px}
+#grid button[aria-pressed=true]{outline:4px solid #3b82f6;outline-offset:-4px}
+#grid button[aria-pressed=true] img{opacity:.5}
+#grid button[aria-pressed=true]::after{content:'✓';position:absolute;right:6px;top:6px;background:#3b82f6;padding:0 7px;border-radius:50%}
 #grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(108px,1fr));gap:2px}
 #grid button{position:relative;aspect-ratio:1;padding:0;border:0;background:#333;color:#fff}
 #grid img{width:100%;height:100%;object-fit:cover;display:block}
@@ -26,11 +32,16 @@ dialog .row>*{flex:1;text-align:center;font:inherit;padding:10px;color:#fff;back
   <button data-type="" aria-pressed="true">Semua</button>
   <button data-type="photo" aria-pressed="false">Foto</button>
   <button data-type="video" aria-pressed="false">Video</button>
+  <button id="select" aria-pressed="false">Pilih</button>
   <button id="refresh" aria-label="Pindai ulang">↻</button>
 </header>
 <p id="status" role="status"></p>
 <main id="grid"></main>
 <p style="text-align:center"><button id="more" hidden>Muat lagi</button></p>
+<div id="bar" hidden>
+  <button id="all">Pilih semua</button>
+  <button id="delete" disabled>Hapus</button>
+</div>
 <dialog id="box">
   <p id="name"></p>
   <div id="view"></div>
@@ -70,7 +81,13 @@ function add(item) {
   img.src = '/thumb?p=' + encodeURIComponent(item.p)
   b.append(img)
   if (item.video) b.append(Object.assign(document.createElement('span'), {textContent: '▶'}))
-  b.onclick = () => open(item, name)
+  b.dataset.path = item.p
+  if (selecting) b.setAttribute('aria-pressed', 'false')
+  b.onclick = () => {
+    if (!selecting) return open(item, name)
+    b.setAttribute('aria-pressed', b.getAttribute('aria-pressed') !== 'true')
+    count()
+  }
   $('grid').append(b)
 }
 
@@ -86,7 +103,45 @@ function open(item, name) {
   $('box').showModal()
 }
 
+let selecting = false
+const tiles = () => [...$('grid').children]
+const selected = () => tiles().filter(b => b.getAttribute('aria-pressed') === 'true')
+function count() {
+  const n = selected().length
+  $('delete').textContent = n ? `Hapus (${n})` : 'Hapus'
+  $('delete').disabled = !n
+}
+function selectMode(on) {
+  selecting = on
+  $('select').setAttribute('aria-pressed', on)
+  $('bar').hidden = !on
+  tiles().forEach(b => on ? b.setAttribute('aria-pressed', 'false') : b.removeAttribute('aria-pressed'))
+  count()
+}
+$('select').onclick = () => selectMode(!selecting)
+$('all').onclick = () => {
+  tiles().forEach(b => b.setAttribute('aria-pressed', 'true'))
+  count()
+}
+$('delete').onclick = async () => {
+  const chosen = selected()
+  if (!confirm(`Hapus permanen ${chosen.length} file dari HP? Tidak bisa dibatalkan.`)) return
+  $('delete').disabled = true
+  try {
+    const r = await fetch('/api/delete', {method: 'POST', headers: {'X-Ctrl': '1'},
+      body: JSON.stringify({paths: chosen.map(b => b.dataset.path)})})
+    const gone = new Set((await r.json()).deleted)
+    selectMode(false)
+    reset(true)
+    if (gone.size < chosen.length) alert(`${gone.size} terhapus, ${chosen.length - gone.size} gagal (file di kartu SD tidak bisa dihapus di Android ini).`)
+  } catch (e) {
+    alert('Gagal menghapus. Cek koneksi lalu muat ulang.')
+    count()
+  }
+}
+
 function reset(refresh) {
+  selectMode(false)
   generation++
   offset = 0
   total = 1
